@@ -498,6 +498,15 @@ typedef struct _rfbClient {
 #ifdef LIBVNCSERVER_HAVE_LIBZ
         uint32_t extendedClipboardServerCapabilities;
 #endif
+        /*
+         * Set to TRUE when the server advertised the rfbTight (16) security
+         * type, i.e. it speaks TightVNC's private 0xFC0002xx UTF-8 clipboard
+         * extension.  Deliberately kept outside the LIBVNCSERVER_HAVE_LIBZ
+         * guard so that the JNI layer can query it independently of the zlib
+         * feature set.
+         */
+        rfbBool tightCutTextUTF8Available;
+
         /**
 	 * Callback fired when "Extended Clipboard" UTF-8 text data is received.
 	 */
@@ -665,6 +674,26 @@ extern rfbBool SendClientCutText(rfbClient* client,char *str, int len);
  * fall back to SendClientCutText() in this case.
  */
 extern rfbBool SendClientCutTextUTF8(rfbClient* client, char *str, int len);
+/**
+ * Enables the TightVNC private UTF-8 clipboard extension on the server side.
+ * The server only starts sending SERVER_CUT_TEXT_UTF8 (0xFC000200) after it
+ * has received this 4-byte message. Call this once, right after the
+ * connection has been initialised, and only if the server advertised the
+ * rfbTight (16) security type (client->tightCutTextUTF8Available).
+ * @param client The client structure through which to send the message
+ * @return true if the message was sent and the server supports the extension
+ */
+extern rfbBool SendTightEnableCutTextUTF8(rfbClient* client);
+/**
+ * Places a UTF-8-encoded string on the server's clipboard using the TightVNC
+ * private CLIENT_CUT_TEXT_UTF8 (0xFC000200) message.
+ * @param client The client structure through which to send the message
+ * @param str The string to send (needs to be UTF-8-encoded, doesn't need to be
+ * NULL terminated)
+ * @param len The length of the string in bytes
+ * @return true if the message was sent successfully, false otherwise
+ */
+extern rfbBool SendTightClientCutTextUTF8(rfbClient* client, const char* str, int len);
 /**
  * Handles messages from the RFB server. You must call this function
  * intermittently so LibVNCClient can parse messages from the server. For

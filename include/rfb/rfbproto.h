@@ -531,6 +531,15 @@ typedef struct {
 #define rfbEncodingQemuExtendedKeyEvent 0xFFFFFEFE /* -258 */
 #define rfbEncodingExtendedClipboard 0xC0A1E5CE
 
+/* TightVNC private UTF-8 clipboard extension (TightVNC vendor "TGHT").
+ * The server dispatcher reads 1 byte; when it is 0xFC it reads 3 more bytes
+ * and reassembles a big-endian 32 bit message id (see RfbDispatcher.cpp).
+ * ENABLE has no payload at all, CUT_TEXT_UTF8 is followed by a big-endian
+ * uint32 length and the raw UTF-8 bytes (no terminating NUL). */
+#define rfbTightClientCutTextUTF8  0xFC000200
+#define rfbTightEnableCutTextUTF8  0xFC000201
+#define rfbTightServerCutTextUTF8  0xFC000200
+
 /* LibVNCServer additions.   We claim 0xFFFE0000 - 0xFFFE00FF */
 #define rfbEncodingKeyboardLedState   0xFFFE0000
 #define rfbEncodingSupportedMessages  0xFFFE0001
