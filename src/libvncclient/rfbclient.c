@@ -227,6 +227,10 @@ DefaultSupportedMessages(rfbClient* client)
 {
     memset((char *)&client->supportedMessages,0,sizeof(client->supportedMessages));
 
+    /* TightVNC private UTF-8 clipboard extension is opt-in: it is enabled
+     * once the server advertised the rfbTight (16) security type. */
+    client->tightCutTextUTF8Available = FALSE;
+
     /* Default client supported messages (universal RFB 3.3 protocol) */
     SetClient2Server(client, rfbSetPixelFormat);
     /* SetClient2Server(client, rfbFixColourMapEntries); Not currently supported */
@@ -500,6 +504,7 @@ ReadSupportedSecurityType(rfbClient* client, uint32_t *result, rfbBool subAuth)
 		case rfbTight:
 			rfbClientLog("TightVNC server detected, enabling TightVNC specific messages\n");
 			DefaultSupportedMessagesTightVNC(client);
+			client->tightCutTextUTF8Available = TRUE;
 			break;
 		}
 
@@ -1024,6 +1029,13 @@ InitialiseRFBConnection(rfbClient* client)
   if (major==3 && minor==5) {
       rfbClientLog("TightVNC server detected, enabling TightVNC specific messages\n",pv);
       DefaultSupportedMessagesTightVNC(client);
+      /* tightCutTextUTF8Available is intentionally NOT set here: every
+       * RFB 3.5 server hits this legacy branch, and a non-TightVNC
+       * server would drop the connection on the private
+       * ENABLE_CUT_TEXT_UTF8 frame. Only a real rfbTight (16) security
+       * type advertisement (see the security type loop above) enables
+       * the private clipboard extension. TightVNC 4.x speaks RFB 3.8,
+       * so nothing is lost for the actual target. */
   }
 
   /* we do not support > RFB3.8 */
@@ -1948,6 +1960,73 @@ SendClientCutTextUTF8(rfbClient* client, char *str, int len)
 #endif
 }
 
+/*
+ * SendTightEnableCutTextUTF8.
+ *
+ * Sends the 4-byte ENABLE_CUT_TEXT_UTF8 (0xFC000201) message of the
+ * TightVNC private clipboard extension.  There is no payload and no length
+ * field: the server dispatcher recognizes the 0xFC prefix, reassembles the
+ * 32 bit id and flips its internal "utf8 clipboard" flag.  Only valid for
+ * servers that advertised rfbTight (16); 0xFC is an unknown message id for
+ * every other server and would tear the connection down.
+ */
+
+rfbBool
+SendTightEnableCutTextUTF8(rfbClient* client)
+{
+  const uint8_t msg[4] = {
+    (uint8_t)(rfbTightEnableCutTextUTF8 >> 24),
+    (uint8_t)(rfbTightEnableCutTextUTF8 >> 16),
+    (uint8_t)(rfbTightEnableCutTextUTF8 >> 8),
+    (uint8_t)(rfbTightEnableCutTextUTF8)
+  };
+
+  if (!client->tightCutTextUTF8Available)
+    return FALSE;
+
+  return WriteToRFBServer(client, (const char *)msg, (unsigned int)sizeof(msg));
+}
+
+/*
+ * SendTightClientCutTextUTF8.
+ *
+ * Sends CLIENT_CUT_TEXT_UTF8 (0xFC000200) followed by a big-endian uint32
+ * byte count and the raw UTF-8 bytes (no terminating NUL).  The length is
+ * assembled by hand so it does not depend on rfbClientSwap32IfLE().
+ */
+
+rfbBool
+SendTightClientCutTextUTF8(rfbClient* client, const char* str, int len)
+{
+    if (!client || !client->tightCutTextUTF8Available)
+        return FALSE;
+    if (len < 0 || len > (1 << 20))
+        return FALSE;
+    if (len > 0 && !str)
+        return FALSE;
+
+    /* Single write: WriteToRFBServer() is not locked on the plain socket
+     * path, so a header+payload two-call sequence could interleave with
+     * the session thread and corrupt the stream. */
+    rfbBool ok;
+    char *buf = (char *)malloc(8 + (size_t)len);
+    if (!buf)
+        return FALSE;
+    buf[0] = 0xFC;
+    buf[1] = 0x00;
+    buf[2] = 0x02;
+    buf[3] = 0x00;
+    buf[4] = (char)((len >> 24) & 0xFF);
+    buf[5] = (char)((len >> 16) & 0xFF);
+    buf[6] = (char)((len >> 8) & 0xFF);
+    buf[7] = (char)(len & 0xFF);
+    if (len > 0)
+        memcpy(buf + 8, str, len);
+    ok = WriteToRFBServer(client, buf, 8 + len);
+    free(buf);
+    return ok;
+}
+
 
 #ifdef LIBVNCSERVER_HAVE_LIBZ
 /*
@@ -2655,6 +2734,63 @@ HandleRFBServerMessage(rfbClient* client)
     if (client->GotXCutText)
       client->GotXCutText(client, buffer, msg.sct.length);
 #endif
+
+    free(buffer);
+
+    break;
+  }
+
+  case (rfbTightServerCutTextUTF8 >> 24):
+  {
+    /* TightVNC private message space (0xFC000200 & friends).  The first
+     * byte has already been consumed into msg.type, so read the remaining
+     * three id bytes and reassemble the big-endian 32 bit message code the
+     * same way the server's RfbDispatcher does. */
+    uint8_t codeBytes[3];
+    uint8_t lenBytes[4];
+    uint32_t code;
+    uint32_t length;
+    char *buffer;
+
+    if (!ReadFromRFBServer(client, (char *)codeBytes, (unsigned int)sizeof(codeBytes)))
+      return FALSE;
+
+    code = 0xFC000000U
+           | ((uint32_t)codeBytes[0] << 16)
+           | ((uint32_t)codeBytes[1] << 8)
+           | ((uint32_t)codeBytes[2]);
+
+    if (code != rfbTightServerCutTextUTF8) {
+      rfbClientErr("Unhandled TightVNC extension message 0x%08X from server\n",
+                   (unsigned int)code);
+      return FALSE;
+    }
+
+    if (!ReadFromRFBServer(client, (char *)lenBytes, (unsigned int)sizeof(lenBytes)))
+      return FALSE;
+
+    length = ((uint32_t)lenBytes[0] << 24)
+             | ((uint32_t)lenBytes[1] << 16)
+             | ((uint32_t)lenBytes[2] << 8)
+             | ((uint32_t)lenBytes[3]);
+
+    if (length > (1u << 20)) {
+      rfbClientErr("Ignoring too big UTF-8 cut text length sent by server: %u B > 1 MB\n",
+                   (unsigned int)length);
+      return FALSE;
+    }
+
+    buffer = malloc((size_t)length + 1);
+
+    if (!buffer || !ReadFromRFBServer(client, buffer, length)) {
+      free(buffer);
+      return FALSE;
+    }
+
+    buffer[length] = 0;
+
+    if (client->GotXCutTextUTF8)
+      client->GotXCutTextUTF8(client, buffer, (int)length);
 
     free(buffer);
 
